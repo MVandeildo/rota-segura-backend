@@ -1,17 +1,22 @@
-
 const db = require('../config/database');
 
 class AusenciaModel {
-    static async create({ aluno_id, responsavel_id, data_ausencia }) {
+    static async create({ aluno_id, email_responsavel, data_ausencia, turno = null }) {
+        const emailLimpo = email_responsavel
+            ? String(email_responsavel).trim().toLowerCase()
+            : null;
+
         const result = await db.query(
             `INSERT INTO ausencias_alunos (
                 aluno_id,
-                responsavel_id,
-                data_ausencia
+                email_responsavel,
+                data_ausencia,
+                data,
+                turno
             )
-            VALUES ($1, $2, $3)
+            VALUES ($1, $2, $3, $3, $4)
             RETURNING *`,
-            [aluno_id, responsavel_id, data_ausencia]
+            [aluno_id, emailLimpo, data_ausencia, turno]
         );
 
         return result.rows[0];
@@ -33,16 +38,19 @@ class AusenciaModel {
             `SELECT
                 aa.id,
                 aa.aluno_id,
+                aa.email_responsavel,
                 aa.data_ausencia,
-                aa.criado_em,
+                aa.data,
+                aa.turno,
+                aa.created_at,
                 a.nome AS aluno_nome,
-                a.responsavel_id,
+                a.email_responsavel AS aluno_email_responsavel,
                 a.rota_id
              FROM ausencias_alunos aa
              INNER JOIN alunos a
                 ON a.id = aa.aluno_id
              WHERE aa.data_ausencia = $1
-               AND a.ativo = TRUE
+               AND COALESCE(a.ativo, TRUE) = TRUE
              ORDER BY a.nome ASC`,
             [data_ausencia]
         );
@@ -55,7 +63,7 @@ class AusenciaModel {
             `SELECT *
              FROM ausencias_alunos
              WHERE aluno_id = $1
-             ORDER BY data_ausencia DESC`,
+             ORDER BY data_ausencia DESC, id DESC`,
             [aluno_id]
         );
 

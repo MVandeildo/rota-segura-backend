@@ -4,10 +4,23 @@ class RotaModel {
     static async findAll() {
         const client = await db.connect();
         try {
+            // Incluindo o json_agg para trazer as paradas também na listagem geral
             const query = `
-                SELECT id, nome, destino_lat, destino_lng, turno, ativa 
-                FROM rotas 
-                ORDER BY id DESC;
+                SELECT r.*, 
+                       COALESCE(
+                           (SELECT json_agg(
+                               json_build_object(
+                                   'id', p.id,
+                                   'endereco', p.endereco,
+                                   'horario_embarque', p.horario_embarque,
+                                   'horario_desembarque', p.horario_desembarque,
+                                   'ordem', p.ordem
+                               ) ORDER BY p.ordem
+                           ) FROM paradas_rota p WHERE p.rota_id = r.id),
+                           '[]'::json
+                       ) AS paradas
+                FROM rotas r 
+                ORDER BY r.id DESC;
             `;
             const result = await client.query(query);
             return result.rows;
@@ -69,7 +82,9 @@ class RotaModel {
             }
 
             await client.query('COMMIT');
-            return novaRota;
+            
+            // CORREÇÃO: Retorna usando findById para garantir que o objeto retorne com as paradas inclusas
+            return await this.findById(novaRota.id);
         } catch (error) {
             await client.query('ROLLBACK');
             throw error;
@@ -163,5 +178,37 @@ class RotaModel {
         return result.rows[0] || null;
     }
 }
+
+const normalizarParadasEntrada = (paradas = []) => {
+    if (!Array.isArray(paradas)) return [];
+    return paradas
+        .filter((p) => p && typeof (p.endereco || p.titulo) === 'string' && (p.endereco || p.titulo).trim())
+        .map((p) => {
+            const endereco = String(p.endereco || p.titulo).trim();
+            const horarioBase = typeof p.horario === 'string' && horaValida(p.horario.slice(0, 5))
+                ? p.horario.slice(0, 5)
+                : null;
+
+            const embarque =
+                typeof p.horario_embarque === 'string' && horaValida(p.horario_embarque.slice(0, 5))
+                    ? p.horario_embarque.slice(0, 5)
+                    : p.acao === 'embarque'
+                        ? horarioBase
+                        : null;
+
+            const desembarque =
+                typeof p.horario_desembarque === 'string' && horaValida(p.horario_desembarque.slice(0, 5))
+                    ? p.horario_desembarque.slice(0, 5)
+                    : p.acao !== 'embarque'
+                        ? horarioBase
+                        : null;
+
+            return {
+                endereco,
+                horario_embarque: embarque,
+                horario_desembarque: desembarque,
+            };
+        });
+};
 
 module.exports = RotaModel;
