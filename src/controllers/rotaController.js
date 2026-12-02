@@ -14,9 +14,9 @@ const validarParadas = (paradas) => Array.isArray(paradas) && paradas.length > 0
     );
 
 exports.criar = async (req, res) => {
-    const { nome, turno = 'MANHA', veiculo_id, motorista_id, destino_lat, destino_lng, paradas = [] } = req.body;
+    const { nome, turno = 'MANHA', motorista_id, destino_lat, destino_lng, paradas = [] } = req.body;
 
-    if (typeof nome !== 'string' || !nome.trim() || !idValido(veiculo_id)) {
+    if (typeof nome !== 'string' || !nome.trim()){
         return res.status(400).json({ erro: "Nome e veiculo_id válido são obrigatórios." });
     }
     if (typeof turno !== 'string' || !turno.trim()) {
@@ -37,8 +37,6 @@ exports.criar = async (req, res) => {
         const novaRota = await RotaModel.create({
             nome: nome.trim(),
             turno: turno.trim().toUpperCase(),
-            veiculo_id: Number(veiculo_id),
-            motorista_id: motorista_id == null ? null : Number(motorista_id),
             destino_lat,
             destino_lng,
             paradas
@@ -206,6 +204,7 @@ exports.iniciar = async (req, res) => {
 
 exports.finalizar = async (req, res) => {
     const { id } = req.params;
+    console.log("Finalizando rota com ID:", id);
     if (!idValido(id)) {
         return res.status(400).json({ erro: 'ID de rota inválido.' });
     }
@@ -215,4 +214,36 @@ exports.finalizar = async (req, res) => {
         console.error("Erro ao finalizar rota:", error);
         return res.status(500).json({ erro: 'Erro ao finalizar rota.' });
     }
+};
+
+const normalizarParadasEntrada = (paradas = []) => {
+    if (!Array.isArray(paradas)) return [];
+    return paradas
+        .filter((p) => p && typeof (p.endereco || p.titulo) === 'string' && (p.endereco || p.titulo).trim())
+        .map((p) => {
+            const endereco = String(p.endereco || p.titulo).trim();
+            const horarioBase = typeof p.horario === 'string' && horaValida(p.horario.slice(0, 5))
+                ? p.horario.slice(0, 5)
+                : null;
+
+            const embarque =
+                typeof p.horario_embarque === 'string' && horaValida(p.horario_embarque.slice(0, 5))
+                    ? p.horario_embarque.slice(0, 5)
+                    : p.acao === 'embarque'
+                        ? horarioBase
+                        : null;
+
+            const desembarque =
+                typeof p.horario_desembarque === 'string' && horaValida(p.horario_desembarque.slice(0, 5))
+                    ? p.horario_desembarque.slice(0, 5)
+                    : p.acao !== 'embarque'
+                        ? horarioBase
+                        : null;
+
+            return {
+                endereco,
+                horario_embarque: embarque,
+                horario_desembarque: desembarque,
+            };
+        });
 };
