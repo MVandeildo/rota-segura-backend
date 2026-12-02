@@ -53,33 +53,40 @@ const normalizarId = (id, campo = 'ID do aluno') => {
     return idNumerico;
 };
 
+// Valida e normaliza o e-mail do responsável.
+const normalizarEmailResponsavel = (email) => {
+    if (typeof email !== 'string' || !email.trim()) {
+        throw criarErro('E-mail do responsável inválido ou não informado.', 401);
+    }
+    return email.trim().toLowerCase();
+};
+
+// Verifica se o e-mail do responsável corresponde ao cadastrado no aluno.
+const possuiVinculoComAluno = (aluno, emailResponsavel) => {
+    if (!aluno || !aluno.email_responsavel) {
+        return false;
+    }
+    return String(aluno.email_responsavel).trim().toLowerCase() === emailResponsavel;
+};
+
 // Registra uma ausência para um aluno.
 const registrarAusencia = async ({
     aluno_id,
     data_ausencia,
-    responsavel_id
+    turno,
+    email_responsavel
 }) => {
     const alunoId = normalizarId(aluno_id);
-    const responsavelId = normalizarId(
-        responsavel_id,
-        'ID do responsável'
-    );
-
+    const emailNormalizado = normalizarEmailResponsavel(email_responsavel);
     const dataNormalizada = normalizarDataAusencia(data_ausencia);
 
     const aluno = await AlunoModel.findById(alunoId);
 
-    // Ajuste opcional: se a sua tabela de alunos não possuir a coluna 'ativo', 
-    // certifique-se de remover a checagem 'aluno.ativo !== true' para evitar erros.
     if (!aluno) {
         throw criarErro('Aluno não encontrado.', 404);
     }
 
-    if (
-        aluno.responsavel_id === null ||
-        aluno.responsavel_id === undefined ||
-        Number(aluno.responsavel_id) !== responsavelId
-    ) {
+    if (!possuiVinculoComAluno(aluno, emailNormalizado)) {
         throw criarErro(
             'Você não tem permissão para registrar ausência para este aluno.',
             403
@@ -98,11 +105,11 @@ const registrarAusencia = async ({
         );
     }
 
-    // CORREÇÃO: Passando também o responsavel_id para satisfazer a restrição NOT NULL da tabela
     return AusenciaModel.create({
         aluno_id: alunoId,
-        responsavel_id: responsavelId,
-        data_ausencia: dataNormalizada
+        email_responsavel: emailNormalizado,
+        data_ausencia: dataNormalizada,
+        turno: turno || aluno.turno || null
     });
 };
 
@@ -114,12 +121,9 @@ const listarAusenciasPorData = async (data) => {
 
 // Lista o histórico de ausências de um aluno,
 // garantindo que o responsável tenha acesso a ele.
-const listarAusenciasPorAluno = async (aluno_id, responsavel_id) => {
+const listarAusenciasPorAluno = async (aluno_id, email_responsavel) => {
     const alunoId = normalizarId(aluno_id);
-    const responsavelId = normalizarId(
-        responsavel_id,
-        'ID do responsável'
-    );
+    const emailNormalizado = normalizarEmailResponsavel(email_responsavel);
 
     const aluno = await AlunoModel.findById(alunoId);
 
@@ -127,7 +131,7 @@ const listarAusenciasPorAluno = async (aluno_id, responsavel_id) => {
         throw criarErro('Aluno não encontrado.', 404);
     }
 
-    if (Number(aluno.responsavel_id) !== responsavelId) {
+    if (!possuiVinculoComAluno(aluno, emailNormalizado)) {
         throw criarErro(
             'Você não tem permissão para consultar as ausências deste aluno.',
             403
@@ -138,12 +142,9 @@ const listarAusenciasPorAluno = async (aluno_id, responsavel_id) => {
 };
 
 // Cancela uma ausência, verificando o vínculo com o responsável.
-const cancelarAusencia = async (id, responsavel_id) => {
+const cancelarAusencia = async (id, email_responsavel) => {
     const ausenciaId = normalizarId(id, 'ID da ausência');
-    const responsavelId = normalizarId(
-        responsavel_id,
-        'ID do responsável'
-    );
+    const emailNormalizado = normalizarEmailResponsavel(email_responsavel);
 
     const ausencia = await AusenciaModel.findById(ausenciaId);
 
@@ -153,10 +154,7 @@ const cancelarAusencia = async (id, responsavel_id) => {
 
     const aluno = await AlunoModel.findById(ausencia.aluno_id);
 
-    if (
-        !aluno ||
-        Number(aluno.responsavel_id) !== responsavelId
-    ) {
+    if (!possuiVinculoComAluno(aluno, emailNormalizado)) {
         throw criarErro(
             'Você não tem permissão para cancelar esta ausência.',
             403
