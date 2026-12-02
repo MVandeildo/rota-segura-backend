@@ -64,6 +64,7 @@ app.get('/api/status', (req, res) => {
 
 app.use('/api/health', healthRoutes);
 app.use("/api/auth", authRouter);
+app.use('/api/v1/health', healthRoutes);
 app.use('/api/usuarios', usuarioRoutes);
 app.use('/api/perfil', perfilRoutes);
 app.use('/api/gestores', gestorRoutes);
