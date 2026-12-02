@@ -1,0 +1,164 @@
+
+const path = require('path');
+const dotenv = require('dotenv');
+const readline = require('readline');
+const { hash } = require('bcryptjs');
+const crypto = require('crypto');
+
+const caminhoEnv = path.resolve(__dirname, '../../.env');
+const resultadoEnv = dotenv.config({ path: caminhoEnv });
+
+if (resultadoEnv.error) {
+    console.error(
+        'Não foi possível carregar o arquivo .env:',
+        resultadoEnv.error.message
+    );
+    process.exit(1);
+}
+
+const db = require('../config/database');
+
+function perguntar(mensagem) {
+    return new Promise((resolve) => {
+        const rl = readline.createInterface({
+            input: process.stdin,
+            output: process.stdout,
+        });
+
+        rl.question(mensagem, (resposta) => {
+            rl.close();
+            resolve(resposta);
+        });
+    });
+}
+
+function gerarSenhaSegura() {
+    return crypto.randomBytes(32).toString('base64url');
+}
+
+async function criarRoot() {
+    let client;
+    let transacaoIniciada = false;
+
+    try {
+        console.log('\n=== CADASTRO DO ROOT - ROTASEGURA ===\n');
+
+        const variaveisObrigatorias = [
+            'DB_USER',
+            'DB_NAME',
+            'DB_PASSWORD',
+        ];
+
+        const variaveisAusentes = variaveisObrigatorias.filter(
+            (variavel) => !process.env[variavel]
+        );
+
+        if (variaveisAusentes.length > 0) {
+            throw new Error(
+                `Variáveis ausentes no .env: ${variaveisAusentes.join(', ')}`
+            );
+        }
+
+        const nome = (await perguntar('Nome do ROOT: ')).trim();
+
+        const email = (await perguntar('E-mail do ROOT: '))
+            .trim()
+            .toLowerCase();
+
+        if (!nome || !email) {
+            throw new Error('Nome e e-mail são obrigatórios.');
+        }
+
+        const emailValido = /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email);
+
+        if (!emailValido) {
+            throw new Error('Informe um e-mail válido.');
+        }
+
+        const password = gerarSenhaSegura();
+
+        const passwordHash = await hash(password, 10);
+
+        client = await db.connect();
+
+        await client.query('BEGIN');
+        transacaoIniciada = true;
+
+        await client.query(
+            'SELECT pg_advisory_xact_lock(741852963)'
+        );
+
+        const rootExistente = await client.query(
+            `SELECT id
+             FROM usuarios
+             WHERE perfil = 'ROOT'
+             LIMIT 1`
+        );
+
+        if (rootExistente.rows.length > 0) {
+            throw new Error(
+                'Já existe um usuário ROOT cadastrado. Operação cancelada.'
+            );
+        }
+
+        const usuarioExistente = await client.query(
+            `SELECT id
+             FROM usuarios
+             WHERE LOWER(email) = LOWER($1)
+             LIMIT 1`,
+            [email]
+        );
+
+        if (usuarioExistente.rows.length > 0) {
+            throw new Error('Já existe um usuário com este e-mail.');
+        }
+
+        // Insere o ROOT no banco
+        const resultado = await client.query(
+            `INSERT INTO usuarios (nome, email, password, perfil)
+             VALUES ($1, $2, $3, $4)
+             RETURNING id, nome, email, perfil, verified, created_at`,
+            [nome, email, passwordHash, 'ROOT']
+        );
+
+        await client.query('COMMIT');
+        transacaoIniciada = false;
+
+        console.log('\nROOT criado com sucesso!');
+        console.table(resultado.rows[0]);
+
+        console.log('\n====================================');
+        console.log('SENHA TEMPORÁRIA DO ROOT:');
+        console.log(password);
+        console.log('====================================');
+        console.log(
+            'Guarde esta senha em um gerenciador seguro. Ela não será exibida novamente.'
+        );
+
+    } catch (error) {
+        if (client && transacaoIniciada) {
+            try {
+                await client.query('ROLLBACK');
+            } catch (erroRollback) {
+                console.error('Erro ao desfazer a transação:', erroRollback.message);
+            }
+        }
+
+        console.error('\nErro ao criar ROOT:', error.message);
+        process.exitCode = 1;
+
+    } finally {
+        if (client) {
+            client.release();
+        }
+
+        try {
+            await db.end();
+        } catch (error) {
+            console.error('Erro ao encerrar conexão:', error.message);
+            process.exitCode = 1;
+        }
+    }
+}
+
+criarRoot();

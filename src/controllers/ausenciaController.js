@@ -1,21 +1,46 @@
+const db = require('../config/database');
 const ausenciaService = require('../services/ausenciaService');
+
+async function obterEmailResponsavel(req) {
+    const emailDireto = req.usuario?.email || req.user?.email || req.body?.email_responsavel;
+    if (emailDireto && String(emailDireto).trim()) {
+        return String(emailDireto).trim().toLowerCase();
+    }
+
+    const usuarioId = req.usuario?.id || req.userId;
+    if (!usuarioId) {
+        return null;
+    }
+
+    const res = await db.query(
+        'SELECT email FROM usuarios WHERE id = $1 LIMIT 1',
+        [usuarioId]
+    );
+
+    const emailBanco = res.rows[0]?.email;
+    return emailBanco ? String(emailBanco).trim().toLowerCase() : null;
+}
 
 const criarAusencia = async (req, res) => {
     try {
-        const { aluno_id, data_ausencia } = req.body;
-        
-        // Padronizado de acordo com os outros métodos (ajuste conforme o seu middleware)
-        const responsavel_id = req.usuario?.id || req.userId; 
+        const { aluno_id, data_ausencia, turno } = req.body;
+        const email_responsavel = await obterEmailResponsavel(req);
 
-        // CORRIGIDO: Chamando corretamente o service ao invés da função local
+        if (!email_responsavel) {
+            return res.status(401).json({
+                erro: 'E-mail do responsável não identificado na sessão.'
+            });
+        }
+
         const novaAusencia = await ausenciaService.criarAusencia({
             aluno_id,
             data_ausencia,
-            responsavel_id
+            turno,
+            email_responsavel
         });
 
         return res.status(201).json({
-            message: "Ausência registrada com sucesso!",
+            message: 'Ausência registrada com sucesso!',
             dados: novaAusencia
         });
     } catch (error) {
@@ -38,7 +63,6 @@ const listarAusenciasPorData = async (req, res) => {
         const ausencias = await ausenciaService.listarAusenciasPorData(data);
 
         return res.status(200).json(ausencias);
-
     } catch (error) {
         return res.status(error.statusCode || 500).json({
             erro: error.message || 'Erro ao consultar ausências.'
@@ -48,9 +72,9 @@ const listarAusenciasPorData = async (req, res) => {
 
 const listarAusenciasPorAluno = async (req, res) => {
     try {
-        const responsavel_id = req.usuario?.id || req.userId;
+        const email_responsavel = await obterEmailResponsavel(req);
 
-        if (!responsavel_id) {
+        if (!email_responsavel) {
             return res.status(401).json({
                 erro: 'Usuário não autenticado.'
             });
@@ -58,11 +82,10 @@ const listarAusenciasPorAluno = async (req, res) => {
 
         const ausencias = await ausenciaService.listarAusenciasPorAluno(
             req.params.alunoId,
-            responsavel_id
+            email_responsavel
         );
 
         return res.status(200).json(ausencias);
-
     } catch (error) {
         return res.status(error.statusCode || 500).json({
             erro: error.message || 'Erro ao consultar histórico.'
@@ -72,9 +95,9 @@ const listarAusenciasPorAluno = async (req, res) => {
 
 const cancelarAusencia = async (req, res) => {
     try {
-        const responsavel_id = req.usuario?.id || req.userId;
+        const email_responsavel = await obterEmailResponsavel(req);
 
-        if (!responsavel_id) {
+        if (!email_responsavel) {
             return res.status(401).json({
                 erro: 'Usuário não autenticado.'
             });
@@ -82,14 +105,13 @@ const cancelarAusencia = async (req, res) => {
 
         const ausencia = await ausenciaService.cancelarAusencia(
             req.params.id,
-            responsavel_id
+            email_responsavel
         );
 
         return res.status(200).json({
             mensagem: 'Ausência cancelada com sucesso.',
             ausencia
         });
-
     } catch (error) {
         return res.status(error.statusCode || 500).json({
             erro: error.message || 'Erro ao cancelar ausência.'
