@@ -7,7 +7,7 @@ const router = express.Router();
 router.get(
     '/auditoria',
     authMiddleware,
-    requirePerfil('ADMIN'),
+    requirePerfil('MOTORISTA', 'RESPONSAVEL'),
     relatorioController.auditoria
 );
 

@@ -7,75 +7,200 @@ const { verify } = require("jsonwebtoken");
 const pool = require("../config/database");
 const enviarEmailRecuperacao = require("../config/enviar_email");
 const { authMiddleware } = require("../utils/protected");
+
 const {
     createAccessToken,
     createRefreshToken,
     sendRefreshToken,
+    clearRefreshToken,
 } = require("../utils/tokens");
 
-// Helper para normalizar variações de perfil entre front-end e banco
+const PERFIS = {
+    MOTORISTA: "MOTORISTA",
+    RESPONSAVEL: "RESPONSAVEL",
+    ALUNO: "ALUNO",
+};
+
+const PERFIS_ONBOARDING = [PERFIS.MOTORISTA, PERFIS.RESPONSAVEL];
+
 const normalizarPerfil = (perfil) => {
     if (!perfil) return null;
-    const p = String(perfil).trim().toUpperCase();
-    if (['ADMINISTRADOR', 'GESTOR', 'ADMIN'].includes(p)) return 'ADMIN'; // Ajuste para 'GESTOR' se sua constraint CHECK usar 'GESTOR'
-    return p;
+    return String(perfil).trim().toUpperCase();
+};
+
+const normalizarEmail = (email) => {
+    return String(email).trim().toLowerCase();
+};
+
+const emailValido = (email) => {
+    return /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email);
+};
+
+const gerarHashToken = (token) => {
+    return crypto.createHash("sha256").update(token).digest("hex");
 };
 
 router.post("/signup", async (req, res) => {
-    try {
-        const { nome, email, password } = req.body;
+    const client = await pool.connect();
 
-        if (!nome || !email || !password) {
+    try {
+        const nome = req.body?.nome;
+        const email = req.body?.email;
+        const senha = req.body?.senha ?? req.body?.password;
+
+        if (
+            typeof nome !== "string" ||
+            typeof email !== "string" ||
+            typeof senha !== "string" ||
+            !nome.trim() ||
+            !email.trim() ||
+            !senha
+        ) {
             return res.status(400).json({
                 message: "Nome, e-mail e senha são obrigatórios.",
                 type: "error",
             });
         }
 
-        const usuarioExistente = await pool.query(
-            "SELECT id FROM usuarios WHERE email = $1",
-            [email.trim().toLowerCase()]
+        if (senha.length < 8) {
+            return res.status(400).json({
+                message: "A senha deve conter no mínimo 8 caracteres.",
+                type: "error",
+            });
+        }
+
+        const emailFormatado = normalizarEmail(email);
+
+        if (!emailValido(emailFormatado)) {
+            return res.status(400).json({
+                message: "Informe um e-mail válido.",
+                type: "error",
+            });
+        }
+
+        const senhaHash = await hash(senha, 10);
+
+        await client.query("BEGIN");
+
+        const novoUsuario = await client.query(
+            `INSERT INTO usuarios (nome, email, senha, perfil)
+             VALUES ($1, $2, $3, $4)
+             RETURNING id, nome, email, verified, perfil`,
+            [
+                nome.trim(),
+                emailFormatado,
+                senhaHash,
+                PERFIS.RESPONSAVEL,
+            ]
         );
 
-        if (usuarioExistente.rows.length > 0) {
-            return res.status(400).json({
-                message: "Usuário já existe!",
+        const usuarioCriado = novoUsuario.rows[0];
+        const accessToken = createAccessToken(usuarioCriado.id);
+        const refreshToken = createRefreshToken(usuarioCriado.id);
+
+        await client.query(
+            `UPDATE usuarios
+             SET refresh_token = $1
+             WHERE id = $2`,
+            [refreshToken, usuarioCriado.id]
+        );
+
+        await client.query("COMMIT");
+
+        sendRefreshToken(res, refreshToken);
+
+        return res.status(201).json({
+            message: "Usuário criado com sucesso! Selecione seu perfil para continuar.",
+            type: "success",
+            accesstoken: accessToken,
+            requiresProfileSelection: true,
+            usuario: usuarioCriado,
+        });
+    } catch (error) {
+        try {
+            await client.query("ROLLBACK");
+        } catch (rollbackError) {
+            console.error("Erro no rollback do signup:", rollbackError);
+        }
+
+        if (error.code === "23505") {
+            return res.status(409).json({
+                message: "Já existe um usuário cadastrado com este e-mail.",
                 type: "warning",
             });
         }
 
-        const passwordHash = await hash(password, 10);
+        console.error("Erro no signup:", error);
 
-        // Cadastro público força perfil RESPONSAVEL por segurança
-        const perfilPadrao = "RESPONSAVEL";
+        return res.status(500).json({
+            message: "Erro ao criar usuário.",
+            type: "error",
+        });
+    } finally {
+        client.release();
+    }
+});
 
-        const novoUsuario = await pool.query(
-            `INSERT INTO usuarios (nome, email, password, perfil)
-             VALUES ($1, $2, $3, $4)
+router.patch("/perfil", authMiddleware, async (req, res) => {
+    try {
+        const perfilSolicitado = normalizarPerfil(req.body?.perfil);
+
+        if (!PERFIS_ONBOARDING.includes(perfilSolicitado)) {
+            return res.status(400).json({
+                message: "Perfil inválido. Escolha MOTORISTA ou RESPONSAVEL.",
+                type: "error",
+            });
+        }
+
+        const usuarioId = req.usuario?.id;
+        if (!usuarioId) {
+            return res.status(401).json({
+                message: "Usuário não autenticado.",
+                type: "error",
+            });
+        }
+
+        const atualizado = await pool.query(
+            `UPDATE usuarios
+             SET perfil = $1
+             WHERE id = $2
              RETURNING id, nome, email, verified, perfil`,
-            [nome.trim(), email.trim().toLowerCase(), passwordHash, perfilPadrao]
+            [perfilSolicitado, usuarioId]
         );
 
-        return res.status(201).json({
-            message: "Usuário criado com sucesso!",
+        if (atualizado.rows.length === 0) {
+            return res.status(404).json({
+                message: "Usuário não encontrado.",
+                type: "error",
+            });
+        }
+
+        return res.status(200).json({
+            message: "Perfil atualizado com sucesso!",
             type: "success",
-            usuario: novoUsuario.rows[0],
+            user: atualizado.rows[0],
         });
     } catch (error) {
-        console.error("Erro no signup:", error);
+        console.error("Erro ao atualizar perfil:", error);
+
         return res.status(500).json({
+            message: "Erro ao salvar o perfil do usuário.",
             type: "error",
-            message: "Erro ao criar usuário!",
-            error: error.message,
         });
     }
 });
 
 router.post("/signin", async (req, res) => {
     try {
-        const { email, password, perfil } = req.body;
+        const email = req.body?.email;
+        const senha = req.body?.senha ?? req.body?.password;
 
-        if (!email || !password) {
+        if (
+            typeof email !== "string" ||
+            typeof senha !== "string" ||
+            !email.trim() ||
+            !senha
+        ) {
             return res.status(400).json({
                 message: "E-mail e senha são obrigatórios.",
                 type: "error",
@@ -83,37 +208,34 @@ router.post("/signin", async (req, res) => {
         }
 
         const resultado = await pool.query(
-            `SELECT id, nome, email, password, verified, perfil
+            `SELECT id, nome, email, senha, verified, perfil
              FROM usuarios
-             WHERE email = $1`,
-            [email.trim().toLowerCase()]
+             WHERE LOWER(email) = LOWER($1)`,
+            [normalizarEmail(email)]
         );
 
         if (resultado.rows.length === 0) {
-            return res.status(404).json({
-                message: "Usuário não existe!",
+            return res.status(401).json({
+                message: "E-mail ou senha inválidos.",
                 type: "error",
             });
         }
 
         const usuario = resultado.rows[0];
+        const senhaCorreta = await compare(senha, usuario.senha);
 
-        const isMatch = await compare(password, usuario.password);
-
-        if (!isMatch) {
+        if (!senhaCorreta) {
             return res.status(401).json({
-                message: "Senha incorreta!",
+                message: "E-mail ou senha inválidos.",
                 type: "error",
             });
         }
 
-        // Validação de perfil case-insensitive e normalizada
-        const perfilSolicitado = normalizarPerfil(perfil);
-        const perfilBanco = normalizarPerfil(usuario.perfil);
+        const perfil = normalizarPerfil(usuario.perfil);
 
-        if (perfilSolicitado && perfilBanco && perfilBanco !== perfilSolicitado) {
+        if (!Object.values(PERFIS).includes(perfil)) {
             return res.status(403).json({
-                message: `Acesso negado. Esta conta está cadastrada como '${usuario.perfil}', não sendo permitido o acesso como '${perfil}'.`,
+                message: "O perfil desta conta não é válido.",
                 type: "error",
             });
         }
@@ -130,99 +252,128 @@ router.post("/signin", async (req, res) => {
 
         sendRefreshToken(res, refreshToken);
 
+        const dadosUsuario = {
+            id: usuario.id,
+            nome: usuario.nome,
+            email: usuario.email,
+            perfil,
+        };
+
         return res.json({
             accesstoken: accessToken,
-            message: "Login com sucesso",
+            message: "Login realizado com sucesso!",
             type: "success",
-            user: {
-                id: usuario.id,
-                nome: usuario.nome,
-                email: usuario.email,
-                perfil: usuario.perfil,
-            },
+            usuario: dadosUsuario,
+            user: dadosUsuario,
         });
     } catch (error) {
         console.error("Erro no signin:", error);
+
         return res.status(500).json({
+            message: "Erro ao fazer login.",
             type: "error",
-            message: "Erro ao fazer login!",
-            error: error.message,
         });
     }
 });
 
-router.post("/logout", (req, res) => {
-    res.clearCookie("refreshtoken");
-    return res.json({
-        message: "Logout realizado com sucesso!",
-        type: "success",
-    });
+router.post("/logout", async (req, res) => {
+    try {
+        const refreshToken = req.cookies?.refreshtoken;
+
+        if (refreshToken) {
+            let decoded;
+
+            try {
+                decoded = verify(
+                    refreshToken,
+                    process.env.REFRESH_TOKEN_SECRET
+                );
+            } catch (error) {
+            }
+
+            if (decoded?.id) {
+                await pool.query(
+                    `UPDATE usuarios
+                     SET refresh_token = NULL
+                     WHERE id = $1 AND refresh_token = $2`,
+                    [decoded.id, refreshToken]
+                );
+            }
+        }
+
+        clearRefreshToken(res);
+
+        return res.json({
+            message: "Logout realizado com sucesso!",
+            type: "success",
+        });
+    } catch (error) {
+        console.error("Erro no logout:", error);
+
+        return res.status(500).json({
+            message: "Erro ao realizar logout.",
+            type: "error",
+        });
+    }
 });
 
 router.post("/refresh_token", async (req, res) => {
     try {
-        const { refreshtoken } = req.cookies;
+        const refreshToken = req.cookies?.refreshtoken;
 
-        if (!refreshtoken) {
+        if (!refreshToken) {
             return res.status(401).json({
-                message: "No refresh token!",
+                message: "Refresh token não encontrado.",
                 type: "error",
             });
         }
 
-        let id;
+        let decoded;
+
         try {
-            const decoded = verify(refreshtoken, process.env.REFRESH_TOKEN_SECRET);
-            id = decoded.id;
+            decoded = verify(
+                refreshToken,
+                process.env.REFRESH_TOKEN_SECRET
+            );
         } catch (error) {
             return res.status(401).json({
-                message: "Invalid refresh token!",
+                message: "Refresh token inválido ou expirado.",
                 type: "error",
             });
         }
 
+        const novoAccessToken = createAccessToken(decoded.id);
+        const novoRefreshToken = createRefreshToken(decoded.id);
+
         const resultado = await pool.query(
-            "SELECT * FROM usuarios WHERE id = $1",
-            [id]
+            `UPDATE usuarios
+             SET refresh_token = $1
+             WHERE id = $2
+               AND refresh_token = $3
+             RETURNING id`,
+            [novoRefreshToken, decoded.id, refreshToken]
         );
 
         if (resultado.rows.length === 0) {
-            return res.status(404).json({
-                message: "Usuário não encontrado!",
-                type: "error",
-            });
-        }
-
-        const usuario = resultado.rows[0];
-
-        if (usuario.refresh_token !== refreshtoken) {
             return res.status(401).json({
-                message: "Invalid refresh token!",
+                message: "Refresh token inválido ou já utilizado.",
                 type: "error",
             });
         }
 
-        const accessToken = createAccessToken(usuario.id);
-        const refreshToken = createRefreshToken(usuario.id);
-
-        await pool.query(
-            "UPDATE usuarios SET refresh_token = $1 WHERE id = $2",
-            [refreshToken, usuario.id]
-        );
-
-        sendRefreshToken(res, refreshToken);
+        sendRefreshToken(res, novoRefreshToken);
 
         return res.json({
-            message: "Atualizado com sucesso!",
+            message: "Token atualizado com sucesso!",
             type: "success",
-            accessToken,
+            accessToken: novoAccessToken,
         });
     } catch (error) {
         console.error("Erro no refresh_token:", error);
+
         return res.status(500).json({
+            message: "Erro ao atualizar token.",
             type: "error",
-            message: "Erro ao atualizar token!",
-            error: error.message,
         });
     }
 });
@@ -235,72 +386,113 @@ router.get("/protected", authMiddleware, async (req, res) => {
     });
 });
 
-router.post("/forgot-password", async (req, res) => {
+router.post("/forgot-senha", async (req, res) => {
     try {
         const { email } = req.body;
 
-        if (!email) {
+        if (typeof email !== "string" || !email.trim()) {
             return res.status(400).json({
                 message: "O e-mail é obrigatório.",
                 type: "error",
             });
         }
 
+        const emailFormatado = normalizarEmail(email);
+
+        if (!emailValido(emailFormatado)) {
+            return res.status(400).json({
+                message: "Informe um e-mail válido.",
+                type: "error",
+            });
+        }
+
+        const mensagemSucesso =
+            "Se o e-mail estiver cadastrado, você receberá as instruções em breve.";
+
         const resultado = await pool.query(
-            "SELECT id, email, nome FROM usuarios WHERE email = $1",
-            [email.trim().toLowerCase()]
+            `SELECT id, email, nome
+             FROM usuarios
+             WHERE email = $1`,
+            [emailFormatado]
         );
 
         if (resultado.rows.length === 0) {
             return res.status(200).json({
-                message: "Se o e-mail estiver cadastrado, você receberá as instruções em breve.",
+                message: mensagemSucesso,
                 type: "success",
             });
         }
 
         const usuario = resultado.rows[0];
+
         const resetToken = crypto.randomBytes(32).toString("hex");
-        const tokenExpiration = new Date(Date.now() + 3600000);
+        const resetTokenHash = gerarHashToken(resetToken);
+        const tokenExpiration = new Date(Date.now() + 60 * 60 * 1000);
 
         await pool.query(
-            `UPDATE usuarios 
-             SET reset_token = $1, reset_token_expires = $2 
+            `UPDATE usuarios
+             SET reset_token = $1,
+                 reset_token_expires = $2
              WHERE id = $3`,
-            [resetToken, tokenExpiration, usuario.id]
+            [resetTokenHash, tokenExpiration, usuario.id]
         );
 
-        const linkRedefinicao = `http://localhost:5173/redefinir-senha?token=${resetToken}`;
-        await enviarEmailRecuperacao(usuario.email, linkRedefinicao, usuario.nome);
+        const frontendUrl = (
+            process.env.FRONTEND_URL || "http://localhost:5173"
+        ).replace(/\/$/, "");
+
+        const linkRedefinicao =
+            `${frontendUrl}/redefinir-senha?token=${resetToken}`;
+
+        await enviarEmailRecuperacao(
+            usuario.email,
+            linkRedefinicao,
+            usuario.nome
+        );
 
         return res.status(200).json({
-            message: "Instruções enviadas com sucesso para o seu e-mail.",
+            message: mensagemSucesso,
             type: "success",
         });
     } catch (error) {
-        console.error("Erro no forgot-password:", error);
+        console.error("Erro no forgot-senha:", error);
+
         return res.status(500).json({
-            type: "error",
             message: "Erro ao processar a solicitação de recuperação de senha.",
-            error: error.message,
+            type: "error",
         });
     }
 });
 
-router.post("/reset-password", async (req, res) => {
+router.post("/reset-senha", async (req, res) => {
     try {
         const { token, novaSenha } = req.body;
 
-        if (!token || !novaSenha) {
+        if (
+            typeof token !== "string" ||
+            typeof novaSenha !== "string" ||
+            !token ||
+            !novaSenha
+        ) {
             return res.status(400).json({
                 message: "Token e nova senha são obrigatórios.",
                 type: "error",
             });
         }
 
+        const tokenHash = gerarHashToken(token);
+        const senhaHash = await hash(novaSenha, 10);
+
         const resultado = await pool.query(
-            `SELECT id FROM usuarios 
-             WHERE reset_token = $1 AND reset_token_expires > NOW()`,
-            [token]
+            `UPDATE usuarios
+             SET senha = $1,
+                 reset_token = NULL,
+                 reset_token_expires = NULL,
+                 refresh_token = NULL
+             WHERE reset_token = $2
+               AND reset_token_expires > NOW()
+             RETURNING id`,
+            [senhaHash, tokenHash]
         );
 
         if (resultado.rows.length === 0) {
@@ -310,111 +502,46 @@ router.post("/reset-password", async (req, res) => {
             });
         }
 
-        const usuario = resultado.rows[0];
-        const senhaHash = await hash(novaSenha, 10);
-
-        await pool.query(
-            `UPDATE usuarios 
-             SET password = $1, reset_token = NULL, reset_token_expires = NULL 
-             WHERE id = $2`,
-            [senhaHash, usuario.id]
-        );
-
         return res.status(200).json({
-            message: "Senha redefinida com sucesso!",
+            message: "Senha redefinida com sucesso! Faça login novamente.",
             type: "success",
         });
     } catch (error) {
-        console.error("Erro no reset-password:", error);
+        console.error("Erro no reset-senha:", error);
+
         return res.status(500).json({
-            type: "error",
             message: "Erro interno ao redefinir a senha.",
-            error: error.message,
-        });
-    }
-});
-
-// Rota protegida para Administradores/Gestores cadastrarem Motoristas ou outros Admins internamente
-router.post("/admin/criar-usuario", authMiddleware, async (req, res) => {
-    try {
-        // 1. Identifica quem está fazendo a requisição usando o ID injetado pelo authMiddleware
-        // (Nota: ajuste 'req.usuario?.id' ou 'req.userId' conforme o seu middleware de proteção)
-        const adminId = req.usuario?.id || req.userId;
-
-        if (!adminId) {
-            return res.status(401).json({ message: "Não autorizado.", type: "error" });
-        }
-
-        // 2. Confere no banco se o usuário logado realmente tem perfil de ADMIN ou GESTOR
-        const adminCheck = await pool.query(
-            "SELECT perfil FROM usuarios WHERE id = $1",
-            [adminId]
-        );
-
-        if (adminCheck.rows.length === 0 || !['ADMIN', 'GESTOR'].includes(adminCheck.rows[0].perfil)) {
-            return res.status(403).json({ 
-                message: "Acesso negado. Apenas administradores podem cadastrar novos membros.", 
-                type: "error" 
-            });
-        }
-
-        // 3. Recebe os dados do novo usuário enviado pelo front-end administrativo
-        const { nome, email, password, perfil } = req.body;
-
-        if (!nome || !email || !password || !perfil) {
-            return res.status(400).json({
-                message: "Nome, e-mail, senha e perfil são obrigatórios.",
-                type: "error",
-            });
-        }
-
-        const perfilFormatado = perfil.trim().toUpperCase();
-        const perfisPermitidos = ['MOTORISTA', 'ADMIN', 'GESTOR', 'RESPONSAVEL'];
-        
-        if (!perfisPermitidos.includes(perfilFormatado)) {
-            return res.status(400).json({
-                message: "Perfil inválido.",
-                type: "error",
-            });
-        }
-
-        // 4. Verifica se o e-mail já existe
-        const usuarioExistente = await pool.query(
-            "SELECT id FROM usuarios WHERE email = $1",
-            [email.trim().toLowerCase()]
-        );
-
-        if (usuarioExistente.rows.length > 0) {
-            return res.status(400).json({
-                message: "Já existe um usuário com este e-mail.",
-                type: "warning",
-            });
-        }
-
-        // 5. Cria o hash da senha e insere no banco com o perfil escolhido (ex: MOTORISTA)
-        const passwordHash = await hash(password, 10);
-
-        const novoUsuario = await pool.query(
-            `INSERT INTO usuarios (nome, email, password, perfil)
-             VALUES ($1, $2, $3, $4)
-             RETURNING id, nome, email, perfil`,
-            [nome.trim(), email.trim().toLowerCase(), passwordHash, perfilFormatado]
-        );
-
-        return res.status(201).json({
-            message: "Usuário cadastrado com sucesso pelo administrador!",
-            type: "success",
-            usuario: novoUsuario.rows[0],
-        });
-
-    } catch (error) {
-        console.error("Erro ao criar usuário por admin:", error);
-        return res.status(500).json({
             type: "error",
-            message: "Erro interno ao cadastrar usuário.",
-            error: error.message,
         });
     }
 });
+
+router.post(
+    "/admin/criar-usuario",
+    authMiddleware,
+    async (req, res) => {
+        try {
+            const novoUsuario = await UsuarioAdminService.criarUsuario(
+                req.usuario,
+                req.body
+            );
+
+            return res.status(201).json({
+                message: "Usuário cadastrado com sucesso!",
+                type: "success",
+                usuario: novoUsuario,
+            });
+        } catch (error) {
+            console.error("Erro ao criar usuário internamente:", error);
+
+            return res.status(error.statusCode || 500).json({
+                message: error.statusCode
+                    ? error.message
+                    : "Erro interno ao cadastrar usuário.",
+                type: "error",
+            });
+        }
+    }
+);
 
 module.exports = router;
