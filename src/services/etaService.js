@@ -1,45 +1,41 @@
 const axios = require("axios");
 
-/**
- * Calcula a estimativa de tempo e distância entre a localização atual do veículo e o destino.
- * Utiliza o serviço de roteamento OSRM (Open Source Routing Machine).
- * 
- * @param {number} origemLat - Latitude atual do veículo
- * @param {number} origemLng - Longitude atual do veículo
- * @param {number} destinoLat - Latitude do destino/parada do aluno
- * @param {number} destinoLng - Longitude do destino/parada do aluno
- * @returns {Promise<{duracaoMinutos: number, distanciaKm: string, etaTexto: string}>}
- */
+const OSRM_BASE_URL = (process.env.OSRM_URL || "http://router.project-osrm.org").replace(/\/+$/, "");
+
+function coordenadaValida(lat, lng) {
+    const nLat = Number(lat);
+    const nLng = Number(lng);
+    return (
+        lat !== null && lat !== undefined && lat !== "" &&
+        lng !== null && lng !== undefined && lng !== "" &&
+        Number.isFinite(nLat) && Number.isFinite(nLng) &&
+        nLat >= -90 && nLat <= 90 &&
+        nLng >= -180 && nLng <= 180
+    );
+}
+
 async function calcularETA(origemLat, origemLng, destinoLat, destinoLng) {
-        try {
-            if (
-            origemLat == null || origemLng == null ||
-            destinoLat == null || destinoLng == null ||
-            !Number.isFinite(Number(origemLat)) ||
-            !Number.isFinite(Number(origemLng)) ||
-            !Number.isFinite(Number(destinoLat)) ||
-            !Number.isFinite(Number(destinoLng))
-        ) {
+    try {
+        if (!coordenadaValida(origemLat, origemLng) || !coordenadaValida(destinoLat, destinoLng)) {
             throw new Error("Coordenadas de origem e destino são inválidas.");
         }
 
-        // OSRM utiliza o formato: {longitude},{latitude};{longitude},{latitude}
-        const url = `http://router.project-osrm.org/route/v1/driving/${origemLng},${origemLat};${destinoLng},${destinoLat}?overview=false`;
+        const lat1 = Number(origemLat);
+        const lng1 = Number(origemLng);
+        const lat2 = Number(destinoLat);
+        const lng2 = Number(destinoLng);
 
-        const response = await axios.get(url);
+        const url = `${OSRM_BASE_URL}/route/v1/driving/${lng1},${lat1};${lng2},${lat2}?overview=false`;
 
-        if (!response.data || !response.data.routes || response.data.routes.length === 0) {
+        const response = await axios.get(url, { timeout: 4000 });
+
+        if (!response.data || !Array.isArray(response.data.routes) || response.data.routes.length === 0) {
             throw new Error("Não foi possível calcular a rota para as coordenadas fornecidas.");
         }
 
         const route = response.data.routes[0];
-        
-        // Duração em segundos convertida para minutos
-        const duracaoSegundos = route.duration;
-        const duracaoMinutos = Math.ceil(duracaoSegundos / 60);
-
-        // Distância em metros convertida para km
-        const distanciaKm = (route.distance / 1000).toFixed(2);
+        const duracaoMinutos = Math.ceil(Number(route.duration) / 60);
+        const distanciaKm = (Number(route.distance) / 1000).toFixed(2);
 
         return {
             duracaoMinutos,
